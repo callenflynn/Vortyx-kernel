@@ -21,7 +21,6 @@ int default_wake_function(struct wait_queue_entry *wq_entry, unsigned mode, int 
 #define WQ_FLAG_CUSTOM		0x04
 #define WQ_FLAG_DONE		0x08
 #define WQ_FLAG_PRIORITY	0x10
-#define WQ_FLAG_POLL_EXCLUSIVE	0x20
 
 /*
  * A single wait-queue entry structure:
@@ -164,6 +163,7 @@ static inline bool wq_has_sleeper(struct wait_queue_head *wq_head)
 
 extern void add_wait_queue(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry);
 extern void add_wait_queue_exclusive(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry);
+extern void add_wait_queue_exclusive_lifo(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry);
 extern void add_wait_queue_priority(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry);
 extern int add_wait_queue_priority_exclusive(struct wait_queue_head *wq_head,
 					     struct wait_queue_entry *wq_entry);
@@ -300,13 +300,13 @@ extern void init_wait_entry(struct wait_queue_entry *wq_entry, int flags);
  * otherwise.
  */
 
-#define ___wait_event(wq_head, condition, state, wq_flag, ret, cmd)		\
+#define ___wait_event(wq_head, condition, state, exclusive, ret, cmd)		\
 ({										\
 	__label__ __out;							\
 	struct wait_queue_entry __wq_entry;					\
 	long __ret = ret;	/* explicit shadow */				\
 										\
-	init_wait_entry(&__wq_entry, wq_flag);					\
+	init_wait_entry(&__wq_entry, exclusive ? WQ_FLAG_EXCLUSIVE : 0);	\
 	for (;;) {								\
 		long __int = prepare_to_wait_event(&wq_head, &__wq_entry, state);\
 										\
@@ -328,7 +328,8 @@ __out:	__ret;									\
 })
 
 #define __wait_event(wq_head, condition)					\
-	(void)__wait_event_state(wq_head, condition, TASK_UNINTERRUPTIBLE)
+	(void)___wait_event(wq_head, condition, TASK_UNINTERRUPTIBLE, 0, 0,	\
+			    schedule())
 
 /**
  * wait_event - sleep until a condition gets true
@@ -366,7 +367,8 @@ do {										\
 } while (0)
 
 #define __wait_event_freezable(wq_head, condition)				\
-	__wait_event_state(wq_head, condition, (TASK_INTERRUPTIBLE|TASK_FREEZABLE))
+	___wait_event(wq_head, condition, (TASK_INTERRUPTIBLE|TASK_FREEZABLE),	\
+			0, 0, schedule())
 
 /**
  * wait_event_freezable - sleep (or freeze) until a condition gets true
@@ -441,8 +443,8 @@ do {										\
 })
 
 #define __wait_event_exclusive_cmd(wq_head, condition, cmd1, cmd2)		\
-	(void)___wait_event(wq_head, condition, TASK_UNINTERRUPTIBLE,		\
-			    WQ_FLAG_EXCLUSIVE, 0, cmd1; schedule(); cmd2)
+	(void)___wait_event(wq_head, condition, TASK_UNINTERRUPTIBLE, 1, 0,	\
+			    cmd1; schedule(); cmd2)
 /*
  * Just like wait_event_cmd(), except it sets exclusive flag
  */
@@ -479,7 +481,8 @@ do {										\
 } while (0)
 
 #define __wait_event_interruptible(wq_head, condition)				\
-	__wait_event_state(wq_head, condition, TASK_INTERRUPTIBLE)
+	___wait_event(wq_head, condition, TASK_INTERRUPTIBLE, 0, 0,		\
+		      schedule())
 
 /**
  * wait_event_interruptible - sleep until a condition gets true
@@ -554,7 +557,7 @@ do {										\
 	}									\
 										\
 	__ret = ___wait_event(wq_head, condition, state, 0, 0,			\
-		if (!hrtimer_sleeper_task_get(&__t)) {				\
+		if (!__t.task) {						\
 			__ret = -ETIME;						\
 			break;							\
 		}								\
@@ -618,7 +621,8 @@ do {										\
 })
 
 #define __wait_event_interruptible_exclusive(wq, condition)			\
-	__wait_event_state_exclusive(wq, condition, TASK_INTERRUPTIBLE)
+	___wait_event(wq, condition, TASK_INTERRUPTIBLE, 1, 0,			\
+		      schedule())
 
 #define wait_event_interruptible_exclusive(wq, condition)			\
 ({										\
@@ -630,7 +634,8 @@ do {										\
 })
 
 #define __wait_event_killable_exclusive(wq, condition)				\
-	__wait_event_state_exclusive(wq, condition, TASK_KILLABLE)
+	___wait_event(wq, condition, TASK_KILLABLE, 1, 0,			\
+		      schedule())
 
 #define wait_event_killable_exclusive(wq, condition)				\
 ({										\
@@ -643,7 +648,8 @@ do {										\
 
 
 #define __wait_event_freezable_exclusive(wq, condition)				\
-	__wait_event_state_exclusive(wq, condition, (TASK_INTERRUPTIBLE|TASK_FREEZABLE))
+	___wait_event(wq, condition, (TASK_INTERRUPTIBLE|TASK_FREEZABLE), 1, 0,\
+			schedule())
 
 #define wait_event_freezable_exclusive(wq, condition)				\
 ({										\
@@ -671,7 +677,7 @@ do {										\
 do {										\
 	might_sleep();								\
 	if (!(condition))							\
-		__wait_event_state(wq_head, condition, TASK_IDLE);		\
+		___wait_event(wq_head, condition, TASK_IDLE, 0, 0, schedule());	\
 } while (0)
 
 /**
@@ -695,7 +701,7 @@ do {										\
 do {										\
 	might_sleep();								\
 	if (!(condition))							\
-		__wait_event_state_exclusive(wq_head, condition, TASK_IDLE);	\
+		___wait_event(wq_head, condition, TASK_IDLE, 1, 0, schedule());	\
 } while (0)
 
 #define __wait_event_idle_timeout(wq_head, condition, timeout)			\
@@ -733,7 +739,7 @@ do {										\
 
 #define __wait_event_idle_exclusive_timeout(wq_head, condition, timeout)	\
 	___wait_event(wq_head, ___wait_cond_timeout(condition),			\
-		      TASK_IDLE, WQ_FLAG_EXCLUSIVE, timeout,			\
+		      TASK_IDLE, 1, timeout,					\
 		      __ret = schedule_timeout(__ret))
 
 /**
@@ -906,7 +912,7 @@ extern int do_wait_intr_irq(wait_queue_head_t *, wait_queue_entry_t *);
 
 
 #define __wait_event_killable(wq, condition)					\
-	__wait_event_state(wq, condition, TASK_KILLABLE)
+	___wait_event(wq, condition, TASK_KILLABLE, 0, 0, schedule())
 
 /**
  * wait_event_killable - sleep until a condition gets true
@@ -976,7 +982,7 @@ extern int do_wait_intr_irq(wait_queue_head_t *, wait_queue_entry_t *);
 })
 
 #define __wait_event_state_exclusive(wq, condition, state)			\
-	___wait_event(wq, condition, state, WQ_FLAG_EXCLUSIVE, 0, schedule())
+	___wait_event(wq, condition, state, 1, 0, schedule())
 
 #define wait_event_state_exclusive(wq, condition, state)			\
 ({										\
@@ -1219,11 +1225,11 @@ do {										\
  */
 void prepare_to_wait(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry, int state);
 bool prepare_to_wait_exclusive(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry, int state);
+void prepare_to_wait_exclusive_lifo(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry, int state);
 long prepare_to_wait_event(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry, int state);
 void finish_wait(struct wait_queue_head *wq_head, struct wait_queue_entry *wq_entry);
 long wait_woken(struct wait_queue_entry *wq_entry, unsigned mode, long timeout);
 int woken_wake_function(struct wait_queue_entry *wq_entry, unsigned mode, int sync, void *key);
-int woken_wake_bit_function(struct wait_queue_entry *wq_entry, unsigned mode, int sync, void *key);
 int autoremove_wake_function(struct wait_queue_entry *wq_entry, unsigned mode, int sync, void *key);
 
 #define DEFINE_WAIT_FUNC(name, function)					\

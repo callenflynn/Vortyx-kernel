@@ -663,18 +663,6 @@ config TCP_CONG_CDG
 	    delay gradients." In Networking 2011. Preprint:
 	    http://caia.swin.edu.au/cv/dahayes/content/networking2011-cdg-preprint.pdf
 
-config TCP_CONG_ROCCET
-	tristate "ROCCET TCP"
-	default n
-	help
-	  TCP ROCCET (RTT oriented CUBIC congestion control exTension) is a
-	  sender-side-only congestion control algorithm based on the TCP CUBIC
-	  protocol stack/TCP CUBIC congestion control algorithm that optimizes
-	  its performance. Especially for networks with large buffers
-	  (wireless, cellular networks), TCP ROCCET has improved performance by
-	  maintaining a similar throughput as CUBIC while reducing latency.
-	  For more information, see: https://arxiv.org/abs/2510.25281
-
 config TCP_CONG_BBR
 	tristate "BBR TCP"
 	default n
@@ -712,6 +700,9 @@ choice
 	config DEFAULT_VEGAS
 		bool "Vegas" if TCP_CONG_VEGAS=y
 
+	config DEFAULT_YEAH
+		bool "YeAH" if TCP_CONG_YEAH=y
+
 	config DEFAULT_VENO
 		bool "Veno" if TCP_CONG_VENO=y
 
@@ -745,6 +736,7 @@ config DEFAULT_TCP_CONG
 	default "htcp" if DEFAULT_HTCP
 	default "hybla" if DEFAULT_HYBLA
 	default "vegas" if DEFAULT_VEGAS
+	default "yeah" if DEFAULT_YEAH
 	default "westwood" if DEFAULT_WESTWOOD
 	default "veno" if DEFAULT_VENO
 	default "reno" if DEFAULT_RENO

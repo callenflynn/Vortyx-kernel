@@ -729,7 +729,7 @@ void elv_update_nr_hw_queues(struct request_queue *q,
 void elevator_set_default(struct request_queue *q)
 {
 	struct elv_change_ctx ctx = {
-		.name = "mq-deadline",
+		.name = "bfq",
 		.no_uevent = true,
 	};
 	int err;
@@ -741,8 +741,8 @@ void elevator_set_default(struct request_queue *q)
 		return;
 
 	/*
-	 * For single queue devices, default to using mq-deadline. If we
-	 * have multiple queues or mq-deadline is not available, default
+	 * For single queue devices, default to using bfq. If we
+	 * have multiple queues or bfq is not available, default
 	 * to "none".
 	 */
 	ctx.type = elevator_find_get(ctx.name);
@@ -817,24 +817,15 @@ ssize_t elv_iosched_store(struct gendisk *disk, const char *buf,
 		ret = -EBUSY;
 		goto out;
 	}
-
-	/*
-	 * The reader lock is shared, so use QUEUE_FLAG_NO_ELV_SWITCH to allow
-	 * only one switch of this queue at a time, and none once the disk is
-	 * going away.
-	 */
-	if (test_and_set_bit(QUEUE_FLAG_NO_ELV_SWITCH, &q->queue_flags)) {
-		ret = -EBUSY;
-		goto out_unlock;
+	if (!blk_queue_no_elv_switch(q)) {
+		ret = elevator_change(q, &ctx);
+		if (!ret)
+			ret = count;
+	} else {
+		ret = -ENOENT;
 	}
-
-	ret = elevator_change(q, &ctx);
-	if (!ret)
-		ret = count;
-
-	blk_queue_flag_clear(QUEUE_FLAG_NO_ELV_SWITCH, q);
-out_unlock:
 	up_read(&set->update_nr_hwq_lock);
+
 out:
 	if (ctx.type)
 		elevator_put(ctx.type);

@@ -299,11 +299,11 @@ struct pstate_funcs {
 static struct pstate_funcs pstate_funcs __read_mostly;
 
 static bool hwp_active __ro_after_init;
+static int hwp_mode_bdw __ro_after_init;
 static bool per_cpu_limits __ro_after_init;
 static bool hwp_forced __ro_after_init;
 static bool hwp_boost __read_mostly;
 static bool hwp_is_hybrid;
-static u32 hwp_desired_mask __read_mostly = ~0U;
 
 static struct cpufreq_driver *intel_pstate_driver __read_mostly;
 
@@ -554,6 +554,54 @@ static int intel_pstate_freq_to_hwp_rel(struct cpudata *cpu, int freq,
 static int intel_pstate_freq_to_hwp(struct cpudata *cpu, int freq)
 {
 	return intel_pstate_freq_to_hwp_rel(cpu, freq, CPUFREQ_RELATION_L);
+}
+
+/**
+ * intel_pstate_hybrid_hwp_adjust - Calibrate HWP performance levels.
+ * @cpu: Target CPU.
+ *
+ * On hybrid processors, HWP may expose more performance levels than there are
+ * P-states accessible through the PERF_CTL interface.  If that happens, the
+ * scaling factor between HWP performance levels and CPU frequency will be less
+ * than the scaling factor between P-state values and CPU frequency.
+ *
+ * In that case, adjust the CPU parameters used in computations accordingly.
+ */
+static void intel_pstate_hybrid_hwp_adjust(struct cpudata *cpu)
+{
+	int perf_ctl_max_phys = cpu->pstate.max_pstate_physical;
+	int perf_ctl_scaling = cpu->pstate.perf_ctl_scaling;
+	int perf_ctl_turbo = pstate_funcs.get_turbo(cpu->cpu);
+	int scaling = cpu->pstate.scaling;
+	int freq;
+
+	pr_debug("CPU%d: PERF_CTL max_phys = %d\n", cpu->cpu, perf_ctl_max_phys);
+	pr_debug("CPU%d: PERF_CTL turbo = %d\n", cpu->cpu, perf_ctl_turbo);
+	pr_debug("CPU%d: PERF_CTL scaling = %d\n", cpu->cpu, perf_ctl_scaling);
+	pr_debug("CPU%d: HWP_CAP guaranteed = %d\n", cpu->cpu, cpu->pstate.max_pstate);
+	pr_debug("CPU%d: HWP_CAP highest = %d\n", cpu->cpu, cpu->pstate.turbo_pstate);
+	pr_debug("CPU%d: HWP-to-frequency scaling factor: %d\n", cpu->cpu, scaling);
+
+	if (scaling == perf_ctl_scaling)
+		return;
+
+	hwp_is_hybrid = true;
+
+	cpu->pstate.turbo_freq = rounddown(cpu->pstate.turbo_pstate * scaling,
+					   perf_ctl_scaling);
+	cpu->pstate.max_freq = rounddown(cpu->pstate.max_pstate * scaling,
+					 perf_ctl_scaling);
+
+	freq = perf_ctl_max_phys * perf_ctl_scaling;
+	cpu->pstate.max_pstate_physical = intel_pstate_freq_to_hwp(cpu, freq);
+
+	freq = cpu->pstate.min_pstate * perf_ctl_scaling;
+	cpu->pstate.min_freq = freq;
+	/*
+	 * Cast the min P-state value retrieved via pstate_funcs.get_min() to
+	 * the effective range of HWP performance levels.
+	 */
+	cpu->pstate.min_pstate = intel_pstate_freq_to_hwp(cpu, freq);
 }
 
 static bool turbo_is_disabled(void)
@@ -931,10 +979,12 @@ static int hybrid_get_cost(struct device *dev, unsigned long freq,
 	 * capacity.  Similarly, P-cores start to be populated when E-cores are
 	 * utilized above 60% of the capacity.
 	 */
-	if (hybrid_get_cpu_type(dev->id) == INTEL_CPU_TYPE_CORE) /* P-core */
+	if (hybrid_get_cpu_type(dev->id) == INTEL_CPU_TYPE_ATOM) {
+		if (hybrid_has_l3(dev->id)) /* E-core */
+			*cost += 1;
+	} else { /* P-core */
 		*cost += 2;
-	else if (hybrid_has_l3(dev->id)) /* E-core */
-		*cost += 1;
+	}
 
 	return 0;
 }
@@ -1008,14 +1058,12 @@ static void hybrid_clear_cpu_capacity(unsigned int cpunum)
 
 static void hybrid_get_capacity_perf(struct cpudata *cpu)
 {
-	u64 hwp_cap = READ_ONCE(cpu->hwp_cap_cached);
-
 	if (READ_ONCE(global.no_turbo)) {
-		cpu->capacity_perf = HWP_GUARANTEED_PERF(hwp_cap);
+		cpu->capacity_perf = cpu->pstate.max_pstate_physical;
 		return;
 	}
 
-	cpu->capacity_perf = HWP_HIGHEST_PERF(hwp_cap);
+	cpu->capacity_perf = HWP_HIGHEST_PERF(READ_ONCE(cpu->hwp_cap_cached));
 }
 
 static void hybrid_set_capacity_of_cpus(void)
@@ -1135,30 +1183,6 @@ static bool hybrid_clear_max_perf_cpu(void)
 	return ret;
 }
 
-static unsigned int intel_pstate_scale_freq_ref(struct cpufreq_policy *policy)
-{
-	if (READ_ONCE(all_cpu_data[policy->cpu]->capacity_perf))
-		return policy->cpuinfo.max_freq;
-
-	return 0;
-}
-
-static void intel_pstate_update_freq_limits(struct cpudata *cpu)
-{
-	int scaling = cpu->pstate.scaling;
-	unsigned int turbo_freq = cpu->pstate.turbo_pstate * scaling;
-	unsigned int max_freq = cpu->pstate.max_pstate * scaling;
-	int perf_ctl_scaling = cpu->pstate.perf_ctl_scaling;
-
-	if (scaling != perf_ctl_scaling) {
-		turbo_freq = rounddown(turbo_freq, perf_ctl_scaling);
-		max_freq = rounddown(max_freq, perf_ctl_scaling);
-	}
-
-	cpu->pstate.turbo_freq = turbo_freq;
-	cpu->pstate.max_freq = max_freq;
-}
-
 static void __intel_pstate_get_hwp_cap(struct cpudata *cpu)
 {
 	u64 cap;
@@ -1171,8 +1195,20 @@ static void __intel_pstate_get_hwp_cap(struct cpudata *cpu)
 
 static void intel_pstate_get_hwp_cap(struct cpudata *cpu)
 {
+	int scaling = cpu->pstate.scaling;
+
 	__intel_pstate_get_hwp_cap(cpu);
-	intel_pstate_update_freq_limits(cpu);
+
+	cpu->pstate.max_freq = cpu->pstate.max_pstate * scaling;
+	cpu->pstate.turbo_freq = cpu->pstate.turbo_pstate * scaling;
+	if (scaling != cpu->pstate.perf_ctl_scaling) {
+		int perf_ctl_scaling = cpu->pstate.perf_ctl_scaling;
+
+		cpu->pstate.max_freq = rounddown(cpu->pstate.max_freq,
+						 perf_ctl_scaling);
+		cpu->pstate.turbo_freq = rounddown(cpu->pstate.turbo_freq,
+						   perf_ctl_scaling);
+	}
 }
 
 static void hybrid_update_capacity(struct cpudata *cpu)
@@ -1351,14 +1387,13 @@ static void intel_pstate_hwp_offline(struct cpudata *cpu)
 /* Enable bit for Dynamic Efficiency Control (DEC) */
 #define POWER_CTL_DEC_ENABLE	27
 
-static DEFINE_MUTEX(power_ctl_update_lock);
 static int power_ctl_ee_state;
 
-static void __set_power_ctl_ee_state(bool input)
+static void set_power_ctl_ee_state(bool input)
 {
 	u64 power_ctl;
 
-	lockdep_assert_held(&power_ctl_update_lock);
+	guard(mutex)(&intel_pstate_driver_lock);
 
 	rdmsrq(MSR_IA32_POWER_CTL, power_ctl);
 	if (input) {
@@ -1369,13 +1404,6 @@ static void __set_power_ctl_ee_state(bool input)
 		power_ctl_ee_state = POWER_CTL_EE_DISABLE;
 	}
 	wrmsrq(MSR_IA32_POWER_CTL, power_ctl);
-}
-
-static void set_power_ctl_ee_state(bool input)
-{
-	guard(mutex)(&power_ctl_update_lock);
-
-	__set_power_ctl_ee_state(input);
 }
 
 static void intel_pstate_hwp_enable(struct cpudata *cpudata);
@@ -1406,13 +1434,11 @@ static int intel_pstate_resume(struct cpufreq_policy *policy)
 
 	pr_debug("CPU %d resuming\n", cpu->cpu);
 
-	scoped_guard(mutex, &power_ctl_update_lock) {
-		/* Only restore if the system default has changed */
-		if (power_ctl_ee_state == POWER_CTL_EE_ENABLE)
-			__set_power_ctl_ee_state(true);
-		else if (power_ctl_ee_state == POWER_CTL_EE_DISABLE)
-			__set_power_ctl_ee_state(false);
-	}
+	/* Only restore if the system default is changed */
+	if (power_ctl_ee_state == POWER_CTL_EE_ENABLE)
+		set_power_ctl_ee_state(true);
+	else if (power_ctl_ee_state == POWER_CTL_EE_DISABLE)
+		set_power_ctl_ee_state(false);
 
 	if (cpu->suspended && hwp_active) {
 		mutex_lock(&intel_pstate_limits_lock);
@@ -1436,24 +1462,16 @@ static void intel_pstate_update_policies(void)
 		cpufreq_update_policy(cpu);
 }
 
-static void __intel_pstate_update_cpuinfo_max_freq(struct cpufreq_policy *policy,
-						   struct cpudata *cpudata)
+static void __intel_pstate_update_max_freq(struct cpufreq_policy *policy,
+					   struct cpudata *cpudata)
 {
-	lockdep_assert_held_write(&policy->rwsem);
+	guard(cpufreq_policy_write)(policy);
 
 	if (hwp_active)
 		intel_pstate_get_hwp_cap(cpudata);
 
 	policy->cpuinfo.max_freq = READ_ONCE(global.no_turbo) ?
 			cpudata->pstate.max_freq : cpudata->pstate.turbo_freq;
-}
-
-static void __intel_pstate_update_max_freq(struct cpufreq_policy *policy,
-					   struct cpudata *cpudata)
-{
-	guard(cpufreq_policy_write)(policy);
-
-	__intel_pstate_update_cpuinfo_max_freq(policy, cpudata);
 
 	refresh_frequency_limits(policy);
 }
@@ -1587,12 +1605,6 @@ static ssize_t store_no_turbo(struct kobject *a, struct kobj_attribute *b,
 		return -EINVAL;
 
 	guard(mutex)(&intel_pstate_driver_lock);
-	/*
-	 * intel_pstate_update_max_freq() skips offline CPUs, and a CPU coming
-	 * online reads global.no_turbo in intel_pstate_cpu_online(). Keep CPUs
-	 * from coming online until every online CPU has the new limit
-	 */
-	guard(cpus_read_lock)();
 
 	if (!intel_pstate_driver)
 		return -EAGAIN;
@@ -2285,53 +2297,22 @@ static int hwp_get_cpu_scaling(int cpu)
 	return intel_pstate_cppc_get_scaling(cpu);
 }
 
-static void intel_pstate_get_hwp_pstates(struct cpudata *cpu)
+static void intel_pstate_set_pstate(struct cpudata *cpu, int pstate)
 {
-	int perf_ctl_max_phys = cpu->pstate.max_pstate_physical;
-	int perf_ctl_scaling = cpu->pstate.perf_ctl_scaling;
-	int perf_ctl_turbo = cpu->pstate.turbo_pstate;
-	int cpuid = cpu->cpu;
-
-	__intel_pstate_get_hwp_cap(cpu);
-
-	if (!pstate_funcs.get_cpu_scaling)
-		return;
-
-	pr_debug("CPU%d: PERF_CTL max_phys = %d\n", cpuid, perf_ctl_max_phys);
-	pr_debug("CPU%d: PERF_CTL turbo = %d\n", cpuid, perf_ctl_turbo);
-	pr_debug("CPU%d: PERF_CTL scaling = %d\n", cpuid, perf_ctl_scaling);
-	pr_debug("CPU%d: PERF_CTL min = %d\n", cpuid, cpu->pstate.min_pstate);
-	pr_debug("CPU%d: HWP_CAP guaranteed = %d\n", cpuid, cpu->pstate.max_pstate);
-	pr_debug("CPU%d: HWP_CAP highest = %d\n", cpuid, cpu->pstate.turbo_pstate);
-
-	cpu->pstate.scaling = pstate_funcs.get_cpu_scaling(cpuid);
-
-	pr_debug("CPU%d: HWP-to-frequency scaling = %d\n", cpuid, cpu->pstate.scaling);
-
+	trace_cpu_frequency(pstate * cpu->pstate.scaling, cpu->cpu);
+	cpu->pstate.current_pstate = pstate;
 	/*
-	 * On hybrid processors, HWP may expose more performance levels than
-	 * there are P-states accessible through the PERF_CTL interface.  If
-	 * that happens, the scaling between HWP performance levels and CPU
-	 * frequency will be less than the scaling between P-state values and
-	 * CPU frequency.  In that case, update the maximum physical non-turbo
-	 * performance level accordingly.
+	 * Generally, there is no guarantee that this code will always run on
+	 * the CPU being updated, so force the register update to run on the
+	 * right CPU.
 	 */
-	if (cpu->pstate.scaling != perf_ctl_scaling) {
-		int freq;
+	wrmsrq_on_cpu(cpu->cpu, MSR_IA32_PERF_CTL,
+		      pstate_funcs.get_val(cpu, pstate));
+}
 
-		freq = perf_ctl_max_phys * perf_ctl_scaling;
-		cpu->pstate.max_pstate_physical = intel_pstate_freq_to_hwp(cpu, freq);
-
-		freq = cpu->pstate.min_freq;
-		cpu->pstate.min_pstate = intel_pstate_freq_to_hwp(cpu, freq);
-
-		hwp_is_hybrid = true;
-	}
-	/*
-	 * If the CPU is going online for the first time and it was offline
-	 * initially, asym capacity scaling may need to be updated.
-	 */
-	hybrid_update_capacity(cpu);
+static void intel_pstate_set_min_pstate(struct cpudata *cpu)
+{
+	intel_pstate_set_pstate(cpu, cpu->pstate.min_pstate);
 }
 
 static void intel_pstate_get_cpu_pstates(struct cpudata *cpu)
@@ -2339,24 +2320,42 @@ static void intel_pstate_get_cpu_pstates(struct cpudata *cpu)
 	int perf_ctl_scaling = pstate_funcs.get_scaling();
 
 	cpu->pstate.max_pstate_physical = pstate_funcs.get_max_physical(cpu->cpu);
-	cpu->pstate.turbo_pstate = pstate_funcs.get_turbo(cpu->cpu);
 	cpu->pstate.min_pstate = pstate_funcs.get_min(cpu->cpu);
-	cpu->pstate.min_freq = cpu->pstate.min_pstate * perf_ctl_scaling;
 	cpu->pstate.perf_ctl_scaling = perf_ctl_scaling;
-	cpu->pstate.scaling = perf_ctl_scaling;
 
-	if (hwp_active)
-		intel_pstate_get_hwp_pstates(cpu);
-	else
+	if (hwp_active && !hwp_mode_bdw) {
+		__intel_pstate_get_hwp_cap(cpu);
+
+		if (pstate_funcs.get_cpu_scaling) {
+			cpu->pstate.scaling = pstate_funcs.get_cpu_scaling(cpu->cpu);
+			intel_pstate_hybrid_hwp_adjust(cpu);
+		} else {
+			cpu->pstate.scaling = perf_ctl_scaling;
+		}
+		/*
+		 * If the CPU is going online for the first time and it was
+		 * offline initially, asym capacity scaling needs to be updated.
+		 */
+		hybrid_update_capacity(cpu);
+	} else {
+		cpu->pstate.scaling = perf_ctl_scaling;
 		cpu->pstate.max_pstate = pstate_funcs.get_max(cpu->cpu);
+		cpu->pstate.turbo_pstate = pstate_funcs.get_turbo(cpu->cpu);
+	}
 
-	intel_pstate_update_freq_limits(cpu);
+	if (cpu->pstate.scaling == perf_ctl_scaling) {
+		cpu->pstate.min_freq = cpu->pstate.min_pstate * perf_ctl_scaling;
+		cpu->pstate.max_freq = cpu->pstate.max_pstate * perf_ctl_scaling;
+		cpu->pstate.turbo_freq = cpu->pstate.turbo_pstate * perf_ctl_scaling;
+	}
 
 	if (pstate_funcs.get_aperf_mperf_shift)
 		cpu->aperf_mperf_shift = pstate_funcs.get_aperf_mperf_shift();
 
 	if (pstate_funcs.get_vid)
 		pstate_funcs.get_vid(cpu);
+
+	intel_pstate_set_min_pstate(cpu);
 }
 
 /*
@@ -2883,22 +2882,8 @@ static void intel_pstate_update_perf_limits(struct cpudata *cpu,
 		 cpu->min_perf_ratio);
 }
 
-static void intel_pstate_set_pstate(struct cpudata *cpu, int pstate)
-{
-	trace_cpu_frequency(pstate * cpu->pstate.scaling, cpu->cpu);
-	cpu->pstate.current_pstate = pstate;
-	/*
-	 * Generally, there is no guarantee that this code will always run on
-	 * the CPU being updated, so force the register update to run on the
-	 * right CPU.
-	 */
-	wrmsrq_on_cpu(cpu->cpu, MSR_IA32_PERF_CTL,
-		      pstate_funcs.get_val(cpu, pstate));
-}
-
 static int intel_pstate_set_policy(struct cpufreq_policy *policy)
 {
-	unsigned int freq = policy->min;
 	struct cpudata *cpu;
 
 	if (!policy->cpuinfo.max_freq)
@@ -2914,23 +2899,7 @@ static int intel_pstate_set_policy(struct cpufreq_policy *policy)
 
 	intel_pstate_update_perf_limits(cpu, policy->min, policy->max);
 
-	if (hwp_active) {
-		/*
-		 * The active mode only requires an update util hook if HWP
-		 * boost is used and the policy is not "performance".
-		 */
-		if (hwp_boost && cpu->policy != CPUFREQ_POLICY_PERFORMANCE) {
-			intel_pstate_set_update_util_hook(policy->cpu);
-		} else {
-			intel_pstate_clear_update_util_hook(policy->cpu);
-			if (cpu->policy == CPUFREQ_POLICY_PERFORMANCE) {
-				freq = cpu->max_perf_ratio * cpu->pstate.scaling;
-				if (cpu->pstate.scaling != cpu->pstate.perf_ctl_scaling)
-					freq = rounddown(freq, cpu->pstate.perf_ctl_scaling);
-			}
-		}
-		intel_pstate_hwp_set(policy->cpu);
-	} else if (cpu->policy == CPUFREQ_POLICY_PERFORMANCE) {
+	if (cpu->policy == CPUFREQ_POLICY_PERFORMANCE) {
 		int pstate = max(cpu->pstate.min_pstate, cpu->max_perf_ratio);
 
 		/*
@@ -2939,17 +2908,25 @@ static int intel_pstate_set_policy(struct cpufreq_policy *policy)
 		 */
 		intel_pstate_clear_update_util_hook(policy->cpu);
 		intel_pstate_set_pstate(cpu, pstate);
-		freq = pstate * cpu->pstate.scaling;
 	} else {
 		intel_pstate_set_update_util_hook(policy->cpu);
 	}
+
+	if (hwp_active) {
+		/*
+		 * When hwp_boost was active before and dynamically it
+		 * was turned off, in that case we need to clear the
+		 * update util hook.
+		 */
+		if (!hwp_boost)
+			intel_pstate_clear_update_util_hook(policy->cpu);
+		intel_pstate_hwp_set(policy->cpu);
+	}
 	/*
-	 * policy->cur is never updated in the intel_pstate driver, but it is
-	 * used as a stale frequency value, so set it to reflect the actual
-	 * requested P-state in the "performance" policy case and to the min
-	 * otherwise.
+	 * policy->cur is never updated with the intel_pstate driver, but it
+	 * is used as a stale frequency value. So, keep it within limits.
 	 */
-	policy->cur = freq;
+	policy->cur = policy->min;
 
 	mutex_unlock(&intel_pstate_limits_lock);
 
@@ -2990,11 +2967,6 @@ static int intel_pstate_verify_policy(struct cpufreq_policy_data *policy)
 	intel_pstate_verify_cpu_policy(all_cpu_data[policy->cpu], policy);
 
 	return 0;
-}
-
-static void intel_pstate_set_min_pstate(struct cpudata *cpu)
-{
-	intel_pstate_set_pstate(cpu, cpu->pstate.min_pstate);
 }
 
 static int intel_cpufreq_cpu_offline(struct cpufreq_policy *policy)
@@ -3043,14 +3015,6 @@ static int intel_pstate_cpu_online(struct cpufreq_policy *policy)
 		hybrid_update_capacity(cpu);
 	}
 
-	/*
-	 * intel_pstate_update_max_freq() skips offline CPUs, so the turbo
-	 * setting or the HWP capabilities may have changed since this CPU
-	 * went offline. Read the HWP capabilities only once HWP is enabled
-	 * again
-	 */
-	__intel_pstate_update_cpuinfo_max_freq(policy, cpu);
-
 	return 0;
 }
 
@@ -3097,7 +3061,6 @@ static int __intel_pstate_cpu_init(struct cpufreq_policy *policy)
 static int intel_pstate_cpu_init(struct cpufreq_policy *policy)
 {
 	int ret = __intel_pstate_cpu_init(policy);
-	struct cpudata *cpu;
 
 	if (ret)
 		return ret;
@@ -3108,11 +3071,11 @@ static int intel_pstate_cpu_init(struct cpufreq_policy *policy)
 	 */
 	policy->policy = CPUFREQ_POLICY_POWERSAVE;
 
-	cpu = all_cpu_data[policy->cpu];
-	if (hwp_active)
+	if (hwp_active) {
+		struct cpudata *cpu = all_cpu_data[policy->cpu];
+
 		cpu->epp_cached = intel_pstate_get_epp(cpu, 0);
-	else
-		intel_pstate_set_min_pstate(cpu);
+	}
 
 	return 0;
 }
@@ -3128,7 +3091,6 @@ static struct cpufreq_driver intel_pstate = {
 	.offline	= intel_pstate_cpu_offline,
 	.online		= intel_pstate_cpu_online,
 	.update_limits	= intel_pstate_update_limits,
-	.scale_freq_ref = intel_pstate_scale_freq_ref,
 	.name		= "intel_pstate",
 };
 
@@ -3192,7 +3154,7 @@ static void intel_cpufreq_hwp_update(struct cpudata *cpu, u32 min, u32 max,
 	value |= HWP_MAX_PERF(max);
 
 	value &= ~HWP_DESIRED_PERF(~0L);
-	value |= HWP_DESIRED_PERF(desired & hwp_desired_mask);
+	value |= HWP_DESIRED_PERF(desired);
 
 	if (value == prev)
 		return;
@@ -3279,7 +3241,6 @@ static unsigned int intel_cpufreq_fast_switch(struct cpufreq_policy *policy,
 static void intel_cpufreq_adjust_perf(struct cpufreq_policy *policy,
 				      unsigned long min_perf,
 				      unsigned long target_perf,
-				      unsigned long max_perf,
 				      unsigned long capacity)
 {
 	struct cpudata *cpu = all_cpu_data[policy->cpu];
@@ -3310,13 +3271,7 @@ static void intel_cpufreq_adjust_perf(struct cpufreq_policy *policy,
 	if (min_pstate > cpu->max_perf_ratio)
 		min_pstate = cpu->max_perf_ratio;
 
-	max_pstate = cap_pstate;
-	if (max_perf < capacity)
-		max_pstate = DIV_ROUND_UP(cap_pstate * max_perf, capacity);
-
-	if (max_pstate > cpu->max_perf_ratio)
-		max_pstate = cpu->max_perf_ratio;
-
+	max_pstate = min(cap_pstate, cpu->max_perf_ratio);
 	if (max_pstate < min_pstate)
 		max_pstate = min_pstate;
 
@@ -3344,6 +3299,8 @@ static int intel_cpufreq_cpu_init(struct cpufreq_policy *policy)
 		return ret;
 
 	policy->cpuinfo.transition_latency = INTEL_CPUFREQ_TRANSITION_LATENCY;
+	/* This reflects the intel_pstate_get_cpu_pstates() setting. */
+	policy->cur = policy->cpuinfo.min_freq;
 
 	req = kzalloc_objs(*req, 2);
 	if (!req) {
@@ -3364,15 +3321,9 @@ static int intel_cpufreq_cpu_init(struct cpufreq_policy *policy)
 		WRITE_ONCE(cpu->hwp_req_cached, value);
 
 		cpu->epp_cached = intel_pstate_get_epp(cpu, value);
-
-		intel_cpufreq_hwp_update(cpu, cpu->pstate.min_pstate,
-					 cpu->pstate.max_pstate,
-					 cpu->pstate.min_pstate, false);
 	} else {
 		policy->transition_delay_us = INTEL_CPUFREQ_TRANSITION_DELAY;
-		intel_pstate_set_min_pstate(cpu);
 	}
-	policy->cur = policy->cpuinfo.min_freq;
 
 	freq = DIV_ROUND_UP(cpu->pstate.turbo_freq * global.min_perf_pct, 100);
 
@@ -3421,11 +3372,10 @@ static void intel_cpufreq_cpu_exit(struct cpufreq_policy *policy)
 
 static int intel_cpufreq_suspend(struct cpufreq_policy *policy)
 {
-	struct cpudata *cpu = all_cpu_data[policy->cpu];
-
 	intel_pstate_suspend(policy);
 
 	if (hwp_active) {
+		struct cpudata *cpu = all_cpu_data[policy->cpu];
 		u64 value = READ_ONCE(cpu->hwp_req_cached);
 
 		/*
@@ -3436,17 +3386,6 @@ static int intel_cpufreq_suspend(struct cpufreq_policy *policy)
 		value &= ~HWP_DESIRED_PERF(~0L);
 		wrmsrq_on_cpu(cpu->cpu, MSR_HWP_REQUEST, value);
 		WRITE_ONCE(cpu->hwp_req_cached, value);
-	} else {
-		/*
-		 * Invalidate the cached P-state value that may be stale when
-		 * the governor is started again during resume and may prevent
-		 * MSR_IA32_PERF_CTL from being updated.
-		 *
-		 * This does not require synchronization because the core
-		 * prevents frequency updates for suspended policies from
-		 * occurring.
-		 */
-		cpu->pstate.current_pstate = 0;
 	}
 
 	return 0;
@@ -3464,7 +3403,6 @@ static struct cpufreq_driver intel_cpufreq = {
 	.suspend	= intel_cpufreq_suspend,
 	.resume		= intel_pstate_resume,
 	.update_limits	= intel_pstate_update_limits,
-	.scale_freq_ref = intel_pstate_scale_freq_ref,
 	.name		= "intel_cpufreq",
 };
 
@@ -3479,8 +3417,6 @@ static void intel_pstate_driver_cleanup(void)
 		if (all_cpu_data[cpu]) {
 			if (intel_pstate_driver == &intel_pstate)
 				intel_pstate_clear_update_util_hook(cpu);
-
-			intel_pstate_disable_hwp_interrupt(all_cpu_data[cpu]);
 
 			kfree(all_cpu_data[cpu]);
 			WRITE_ONCE(all_cpu_data[cpu], NULL);
@@ -3693,12 +3629,12 @@ static struct acpi_platform_list plat_info[] __initdata = {
 static bool __init intel_pstate_platform_pwr_mgmt_exists(void)
 {
 	const struct x86_cpu_id *id;
-	u64 misc_pwr = 0;
+	u64 misc_pwr;
 	int idx;
 
 	id = x86_match_cpu(intel_pstate_cpu_oob_ids);
 	if (id) {
-		rdmsrq_safe(MSR_MISC_PWR_MGMT, &misc_pwr);
+		rdmsrq(MSR_MISC_PWR_MGMT, misc_pwr);
 		if (misc_pwr & BITMASK_OOB) {
 			pr_debug("Bit 8 or 18 in the MISC_PWR_MGMT MSR set\n");
 			pr_debug("P states are controlled in Out of Band mode by the firmware/hardware\n");
@@ -3738,14 +3674,14 @@ static inline bool intel_pstate_has_acpi_ppc(void) { return false; }
 static inline void intel_pstate_request_control_from_smm(void) {}
 #endif /* CONFIG_ACPI */
 
-#define INTEL_PSTATE_HWP_NOT_HYBRID	0x01
+#define INTEL_PSTATE_HWP_BROADWELL	0x01
 
 #define X86_MATCH_HWP(vfm, hwp_mode)				\
 	X86_MATCH_VFM_FEATURE(vfm, X86_FEATURE_HWP, hwp_mode)
 
 static const struct x86_cpu_id hwp_support_ids[] __initconst = {
-	X86_MATCH_HWP(INTEL_BROADWELL_X,	INTEL_PSTATE_HWP_NOT_HYBRID),
-	X86_MATCH_HWP(INTEL_BROADWELL_D,	INTEL_PSTATE_HWP_NOT_HYBRID),
+	X86_MATCH_HWP(INTEL_BROADWELL_X,	INTEL_PSTATE_HWP_BROADWELL),
+	X86_MATCH_HWP(INTEL_BROADWELL_D,	INTEL_PSTATE_HWP_BROADWELL),
 	X86_MATCH_HWP(INTEL_ANY,		0),
 	{}
 };
@@ -3817,9 +3753,9 @@ static bool hwp_check_epp(void)
 
 static bool hwp_check_dec(void)
 {
-	u64 power_ctl = 0;
+	u64 power_ctl;
 
-	rdmsrq_safe(MSR_IA32_POWER_CTL, &power_ctl);
+	rdmsrq(MSR_IA32_POWER_CTL, power_ctl);
 	return !!(power_ctl & BIT(POWER_CTL_DEC_ENABLE));
 }
 
@@ -3844,7 +3780,6 @@ static int __init intel_pstate_init(void)
 	id = x86_match_cpu(hwp_support_ids);
 	if (id) {
 		bool epp_present = hwp_check_epp();
-		bool dec_present = hwp_check_dec();
 
 		/*
 		 * If HWP is enabled already, there is no choice but to deal
@@ -3856,7 +3791,7 @@ static int __init intel_pstate_init(void)
 			no_hwp = 0;
 		} else if (no_load) {
 			return -ENODEV;
-		} else if (!epp_present && !dec_present) {
+		} else if (!epp_present && !hwp_check_dec()) {
 			/*
 			 * Avoid enabling HWP for processors without EPP support
 			 * unless the Dynamic Efficiency Control (DEC) enable
@@ -3871,6 +3806,7 @@ static int __init intel_pstate_init(void)
 
 		if (!no_hwp) {
 			hwp_active = true;
+			hwp_mode_bdw = id->driver_data;
 			intel_pstate.attr = hwp_cpufreq_attrs;
 			intel_cpufreq.attr = hwp_cpufreq_attrs;
 			intel_cpufreq.flags |= CPUFREQ_NEED_UPDATE_LIMITS;
@@ -3878,11 +3814,7 @@ static int __init intel_pstate_init(void)
 			if (!default_driver)
 				default_driver = &intel_pstate;
 
-			if (dec_present)
-				hwp_desired_mask = 0;
-
-			if (!id->driver_data)
-				pstate_funcs.get_cpu_scaling = hwp_get_cpu_scaling;
+			pstate_funcs.get_cpu_scaling = hwp_get_cpu_scaling;
 
 			goto hwp_cpu_matched;
 		}
@@ -3990,6 +3922,8 @@ static int __init intel_pstate_setup(char *str)
 
 	if (!strcmp(str, "disable"))
 		no_load = 1;
+	else if (!strcmp(str, "enable"))
+		no_load = 0;
 	else if (!strcmp(str, "active"))
 		default_driver = &intel_pstate;
 	else if (!strcmp(str, "passive"))

@@ -34,13 +34,14 @@
 #include <linux/nospec.h>
 #include <linux/pm_runtime.h>
 #include <linux/string_choices.h>
-#include <linux/units.h>
 #include <asm/processor.h>
 
 #define MAX_NUM_OF_FEATURES_PER_SUBSET		8
 #define MAX_NUM_OF_SUBSETS			8
 
 #define DEVICE_ATTR_IS(_name)		(attr_id == device_attr_id__##_name)
+
+#define power_2_mwatt(power)	(((power) >> 8) * 1000 + ((power) & 0xff))
 
 struct od_attribute {
 	struct kobj_attribute	attribute;
@@ -98,37 +99,6 @@ const char * const amdgpu_pp_profile_name[] = {
 	"CAPPED",
 	"UNCAPPED",
 };
-
-static int amdgpu_pm_parse_long_params(char *str, long *params,
-				       uint32_t max_params,
-				       uint32_t *num_params)
-{
-	const char delimiter[] = { ' ', '\n', '\0' };
-	uint32_t count = 0;
-	char *sub_str;
-	int ret;
-
-	if (!params || !num_params)
-		return -EINVAL;
-
-	while ((sub_str = strsep(&str, delimiter)) != NULL) {
-		if (strlen(sub_str) == 0)
-			continue;
-		if (count >= max_params)
-			return -EINVAL;
-		ret = kstrtol(sub_str, 0, &params[count]);
-		if (ret)
-			return -EINVAL;
-		count++;
-		if (!str)
-			break;
-		while (isspace(*str))
-			str++;
-	}
-	*num_params = count;
-
-	return 0;
-}
 
 /**
  * amdgpu_pm_dev_state_check - Check if device can be accessed.
@@ -594,18 +564,24 @@ static ssize_t amdgpu_get_pp_table(struct device *dev,
 {
 	struct drm_device *ddev = dev_get_drvdata(dev);
 	struct amdgpu_device *adev = drm_to_adev(ddev);
+	char *table = NULL;
 	int size, ret;
 
 	ret = amdgpu_pm_get_access_if_active(adev);
 	if (ret)
 		return ret;
 
-	size = amdgpu_dpm_get_pp_table(adev, buf, PAGE_SIZE - 1);
+	size = amdgpu_dpm_get_pp_table(adev, &table);
 
 	amdgpu_pm_put_access(adev);
 
 	if (size <= 0)
 		return size;
+
+	if (size >= PAGE_SIZE)
+		size = PAGE_SIZE - 1;
+
+	memcpy(buf, table, size);
 
 	return size;
 }
@@ -793,6 +769,8 @@ static ssize_t amdgpu_set_pp_od_clk_voltage(struct device *dev,
 	long parameter[64];
 	char buf_cpy[128];
 	char *tmp_str;
+	char *sub_str;
+	const char delimiter[3] = {' ', '\n', '\0'};
 	uint32_t type;
 
 	if (count > 127 || count == 0)
@@ -827,10 +805,22 @@ static ssize_t amdgpu_set_pp_od_clk_voltage(struct device *dev,
 		tmp_str++;
 	while (isspace(*++tmp_str));
 
-	ret = amdgpu_pm_parse_long_params(
-		tmp_str, parameter, ARRAY_SIZE(parameter), &parameter_size);
-	if (ret)
-		return ret;
+	while ((sub_str = strsep(&tmp_str, delimiter)) != NULL) {
+		if (strlen(sub_str) == 0)
+			continue;
+		if (parameter_size >= ARRAY_SIZE(parameter))
+			return -EINVAL;
+		ret = kstrtol(sub_str, 0, &parameter[parameter_size]);
+		if (ret)
+			return -EINVAL;
+		parameter_size++;
+
+		if (!tmp_str)
+			break;
+
+		while (isspace(*tmp_str))
+			tmp_str++;
+	}
 
 	ret = amdgpu_pm_get_access(adev);
 	if (ret < 0)
@@ -1403,9 +1393,11 @@ static ssize_t amdgpu_set_pp_power_profile_mode(struct device *dev,
 	struct amdgpu_device *adev = drm_to_adev(ddev);
 	uint32_t parameter_size = 0;
 	long parameter[64];
-	char buf_cpy[128];
+	char *sub_str, buf_cpy[128];
+	char *tmp_str;
 	char tmp[2];
 	long int profile_mode = 0;
+	const char delimiter[3] = {' ', '\n', '\0'};
 
 	/* Reject empty/whitespace strings - fuzzing found this is not validated */
 	if (count == 0 || sysfs_streq(buf, ""))
@@ -1423,11 +1415,19 @@ static ssize_t amdgpu_set_pp_power_profile_mode(struct device *dev,
 		while (isspace(*buf))
 			buf++;
 		strscpy(buf_cpy, buf, sizeof(buf_cpy));
-		ret = amdgpu_pm_parse_long_params(buf_cpy, parameter,
-						  ARRAY_SIZE(parameter) - 1,
-						  &parameter_size);
-		if (ret)
-			return ret;
+		tmp_str = buf_cpy;
+		while ((sub_str = strsep(&tmp_str, delimiter)) != NULL) {
+			if (strlen(sub_str) == 0)
+				continue;
+			ret = kstrtol(sub_str, 0, &parameter[parameter_size]);
+			if (ret)
+				return -EINVAL;
+			parameter_size++;
+			if (!tmp_str)
+				break;
+			while (isspace(*tmp_str))
+				tmp_str++;
+		}
 	}
 	parameter[parameter_size] = profile_mode;
 
@@ -1780,6 +1780,7 @@ static ssize_t amdgpu_get_gpu_metrics(struct device *dev,
 {
 	struct drm_device *ddev = dev_get_drvdata(dev);
 	struct amdgpu_device *adev = drm_to_adev(ddev);
+	void *gpu_metrics;
 	ssize_t size = 0;
 	int ret;
 
@@ -1787,9 +1788,14 @@ static ssize_t amdgpu_get_gpu_metrics(struct device *dev,
 	if (ret)
 		return ret;
 
-	size = amdgpu_dpm_get_gpu_metrics(adev, buf, PAGE_SIZE - 1);
+	size = amdgpu_dpm_get_gpu_metrics(adev, &gpu_metrics);
 	if (size <= 0)
 		goto out;
+
+	if (size >= PAGE_SIZE)
+		size = PAGE_SIZE - 1;
+
+	memcpy(buf, gpu_metrics, size);
 
 out:
 	amdgpu_pm_put_access(adev);
@@ -2023,7 +2029,6 @@ static int pp_dpm_clk_default_attr_update(struct amdgpu_device *adev, struct amd
 		      gc_ver == IP_VERSION(11, 0, 1) ||
 		      gc_ver == IP_VERSION(11, 0, 4) ||
 		      gc_ver == IP_VERSION(11, 5, 0) ||
-		      gc_ver == IP_VERSION(11, 5, 1) ||
 		      gc_ver == IP_VERSION(11, 0, 2) ||
 		      gc_ver == IP_VERSION(11, 0, 3) ||
 		      amdgpu_is_multi_aid(adev)))
@@ -2032,8 +2037,7 @@ static int pp_dpm_clk_default_attr_update(struct amdgpu_device *adev, struct amd
 		if (!((gc_ver == IP_VERSION(10, 3, 1) ||
 		       gc_ver == IP_VERSION(10, 3, 0) ||
 		       gc_ver == IP_VERSION(11, 0, 2) ||
-		       gc_ver == IP_VERSION(11, 0, 3) ||
-		       gc_ver == IP_VERSION(11, 5, 1)) && adev->vcn.num_vcn_inst >= 2))
+		       gc_ver == IP_VERSION(11, 0, 3)) && adev->vcn.num_vcn_inst >= 2))
 			*states = ATTR_STATE_UNSUPPORTED;
 	} else if (DEVICE_ATTR_IS(pp_dpm_dclk)) {
 		if (!(gc_ver == IP_VERSION(10, 3, 1) ||
@@ -2046,7 +2050,6 @@ static int pp_dpm_clk_default_attr_update(struct amdgpu_device *adev, struct amd
 		      gc_ver == IP_VERSION(11, 0, 1) ||
 		      gc_ver == IP_VERSION(11, 0, 4) ||
 		      gc_ver == IP_VERSION(11, 5, 0) ||
-		      gc_ver == IP_VERSION(11, 5, 1) ||
 		      gc_ver == IP_VERSION(11, 0, 2) ||
 		      gc_ver == IP_VERSION(11, 0, 3) ||
 		      amdgpu_is_multi_aid(adev)))
@@ -2055,8 +2058,7 @@ static int pp_dpm_clk_default_attr_update(struct amdgpu_device *adev, struct amd
 		if (!((gc_ver == IP_VERSION(10, 3, 1) ||
 		       gc_ver == IP_VERSION(10, 3, 0) ||
 		       gc_ver == IP_VERSION(11, 0, 2) ||
-		       gc_ver == IP_VERSION(11, 0, 3) ||
-		       gc_ver == IP_VERSION(11, 5, 1)) && adev->vcn.num_vcn_inst >= 2))
+		       gc_ver == IP_VERSION(11, 0, 3)) && adev->vcn.num_vcn_inst >= 2))
 			*states = ATTR_STATE_UNSUPPORTED;
 	} else if (DEVICE_ATTR_IS(pp_dpm_pcie)) {
 		if (amdgpu_is_multi_aid(adev))
@@ -2211,10 +2213,8 @@ out:
 /**
  * DOC: cur_node_power_limit
  *
- * The amdgpu driver provides a sysfs API for reading and writing the current node
- * power limit in watts. The file cur_node_power_limit is used for this. Writing a
- * new limit sends SetNpmLimit to PMFW. The file is writable only when the ASIC
- * reports the write capability bit for this attribute.
+ * The amdgpu driver provides a sysfs API for retrieving current node power limit.
+ * The file cur_node_power_limit is used for this.
  */
 static ssize_t amdgpu_show_cur_node_power_limit(struct device *dev,
 						struct device_attribute *attr, char *buf)
@@ -2231,27 +2231,6 @@ static ssize_t amdgpu_show_cur_node_power_limit(struct device *dev,
 		return r;
 
 	return sysfs_emit(buf, "%u\n", nplimit);
-}
-
-static ssize_t amdgpu_store_cur_node_power_limit(struct device *dev,
-						 struct device_attribute *attr,
-						 const char *buf, size_t count)
-{
-	struct drm_device *ddev = dev_get_drvdata(dev);
-	struct amdgpu_device *adev = drm_to_adev(ddev);
-	u32 limit;
-	int r;
-
-	r = amdgpu_pm_get_access_if_active(adev);
-	if (r)
-		return r;
-
-	r = kstrtou32(buf, 0, &limit);
-	if (!r)
-		r = amdgpu_dpm_set_npm_limit(adev, limit);
-
-	amdgpu_pm_put_access(adev);
-	return r ? r : count;
 }
 
 /**
@@ -2282,23 +2261,23 @@ static ssize_t amdgpu_show_node_power(struct device *dev,
  *
  * The amdgpu driver provides a sysfs API for retrieving current node power management status.
  * The file npm_status is used for this. It shows the status as enabled or disabled based on
- * current node power or npm status value. If node power or npm status is zero, status is
- * disabled else enabled.
+ * current node power value. If node power is zero, status is disabled else enabled.
  */
 static ssize_t amdgpu_show_npm_status(struct device *dev,
 				      struct device_attribute *attr, char *buf)
 {
 	struct drm_device *ddev = dev_get_drvdata(dev);
 	struct amdgpu_device *adev = drm_to_adev(ddev);
-	u32 npm_status;
+	u32 npower;
 	int r;
 
-	r = amdgpu_pm_get_sensor_generic(adev, AMDGPU_PP_SENSOR_NPMSTATUS,
-					 (void *)&npm_status);
+	/* get the node power */
+	r = amdgpu_pm_get_sensor_generic(adev, AMDGPU_PP_SENSOR_NODEPOWER,
+					 (void *)&npower);
 	if (r)
 		return r;
 
-	return sysfs_emit(buf, "%s\n", str_enabled_disabled(npm_status));
+	return sysfs_emit(buf, "%s\n", str_enabled_disabled(npower));
 }
 
 /**
@@ -2395,8 +2374,7 @@ static ssize_t amdgpu_show_baseboard_power_limit(struct device *dev,
 
 static DEVICE_ATTR(baseboard_temp, 0444, amdgpu_get_baseboard_temp_metrics, NULL);
 static DEVICE_ATTR(gpuboard_temp, 0444, amdgpu_get_gpuboard_temp_metrics, NULL);
-static DEVICE_ATTR(cur_node_power_limit, 0644, amdgpu_show_cur_node_power_limit,
-		   amdgpu_store_cur_node_power_limit);
+static DEVICE_ATTR(cur_node_power_limit, 0444, amdgpu_show_cur_node_power_limit, NULL);
 static DEVICE_ATTR(node_power, 0444, amdgpu_show_node_power, NULL);
 static DEVICE_ATTR(global_ppt_resid, 0444, amdgpu_show_global_ppt_resid, NULL);
 static DEVICE_ATTR(max_node_power_limit, 0444, amdgpu_show_max_node_power_limit, NULL);
@@ -2748,9 +2726,10 @@ static int default_attr_update(struct amdgpu_device *adev, struct amdgpu_device_
 			*states = ATTR_STATE_UNSUPPORTED;
 	} else if (DEVICE_ATTR_IS(pp_table)) {
 		int ret;
+		char *tmp = NULL;
 
-		ret = amdgpu_dpm_get_pp_table(adev, NULL, 0);
-		if (ret <= 0)
+		ret = amdgpu_dpm_get_pp_table(adev, &tmp);
+		if (ret == -EOPNOTSUPP || !tmp)
 			*states = ATTR_STATE_UNSUPPORTED;
 		else
 			*states = ATTR_STATE_SUPPORTED;
@@ -3385,7 +3364,7 @@ static int amdgpu_hwmon_get_power(struct device *dev,
 		return r;
 
 	/* convert to microwatts */
-	return query * 1000;
+	return power_2_mwatt(query) * 1000;
 }
 
 static ssize_t amdgpu_hwmon_show_power_avg(struct device *dev,
@@ -3446,6 +3425,9 @@ static ssize_t amdgpu_hwmon_show_power_cap_min(struct device *dev,
 					 struct device_attribute *attr,
 					 char *buf)
 {
+	if (amdgpu_ignore_min_pcap)
+		return sysfs_emit(buf, "%i\n", 0);
+
 	return amdgpu_hwmon_show_power_cap_generic(dev, attr, buf, PP_PWR_LIMIT_MIN);
 }
 
@@ -3979,14 +3961,18 @@ out_pm_put:
 	return size;
 }
 
-static int parse_input_od_command_lines(const char *buf, size_t count,
-					u32 *type, long *params,
-					uint32_t max_params,
+static int parse_input_od_command_lines(const char *buf,
+					size_t count,
+					u32 *type,
+					long *params,
+					size_t params_max,
 					uint32_t *num_of_params)
 {
+	const char delimiter[3] = {' ', '\n', '\0'};
 	uint32_t parameter_size = 0;
 	char buf_cpy[128] = {0};
-	char *tmp_str;
+	char *tmp_str, *sub_str;
+	int ret;
 
 	if (count > sizeof(buf_cpy) - 1)
 		return -EINVAL;
@@ -4011,8 +3997,28 @@ static int parse_input_od_command_lines(const char *buf, size_t count,
 		break;
 	}
 
-	return amdgpu_pm_parse_long_params(tmp_str, params, max_params,
-					   num_of_params);
+	while ((sub_str = strsep(&tmp_str, delimiter)) != NULL) {
+		if (strlen(sub_str) == 0)
+			continue;
+
+		if (parameter_size >= params_max)
+			return -EINVAL;
+
+		ret = kstrtol(sub_str, 0, &params[parameter_size]);
+		if (ret)
+			return -EINVAL;
+		parameter_size++;
+
+		if (!tmp_str)
+			break;
+
+		while (isspace(*tmp_str))
+			tmp_str++;
+	}
+
+	*num_of_params = parameter_size;
+
+	return 0;
 }
 
 static int
@@ -4025,7 +4031,10 @@ amdgpu_distribute_custom_od_settings(struct amdgpu_device *adev,
 	long parameter[64];
 	int ret;
 
-	ret = parse_input_od_command_lines(in_buf, count, &cmd_type, parameter,
+	ret = parse_input_od_command_lines(in_buf,
+					   count,
+					   &cmd_type,
+					   parameter,
 					   ARRAY_SIZE(parameter),
 					   &parameter_size);
 	if (ret)
@@ -4750,37 +4759,6 @@ err_out:
 	return ret;
 }
 
-static void amdgpu_pm_npm_sysfs_init(struct amdgpu_device *adev)
-{
-	static const struct {
-		struct device_attribute *attr;
-		unsigned int field;
-	} files[] = {
-		{ &dev_attr_cur_node_power_limit, AMDGPU_NPM_CAP_CUR_NODE_POWER_LIMIT },
-		{ &dev_attr_node_power, AMDGPU_NPM_CAP_NODE_POWER },
-		{ &dev_attr_global_ppt_resid, AMDGPU_NPM_CAP_GLOBAL_PPT_RESID },
-		{ &dev_attr_max_node_power_limit, AMDGPU_NPM_CAP_MAX_NODE_POWER_LIMIT },
-		{ &dev_attr_npm_status, AMDGPU_NPM_CAP_NPM_STATUS },
-	};
-	u64 cap = amdgpu_dpm_get_npm_cap(adev);
-	int i;
-
-	if (!cap)
-		return;
-
-	for (i = 0; i < ARRAY_SIZE(files); i++) {
-		unsigned int bits = (cap >> (files[i].field * 2)) & 0x3;
-		struct device_attribute *attr = files[i].attr;
-
-		if (!bits)
-			continue;
-
-		attr->attr.mode = ((bits & BIT(1)) && attr->store) ? 0644 : 0444;
-		sysfs_add_file_to_group(&adev->dev->kobj, &attr->attr,
-					amdgpu_board_attr_group.name);
-	}
-}
-
 int amdgpu_pm_sysfs_init(struct amdgpu_device *adev)
 {
 	enum amdgpu_sriov_vf_mode mode;
@@ -4852,7 +4830,21 @@ int amdgpu_pm_sysfs_init(struct amdgpu_device *adev)
 					    &amdgpu_board_attr_group);
 		if (ret)
 			goto err_out1;
-		amdgpu_pm_npm_sysfs_init(adev);
+		if (amdgpu_pm_get_sensor_generic(adev, AMDGPU_PP_SENSOR_MAXNODEPOWERLIMIT,
+						 (void *)&tmp) != -EOPNOTSUPP) {
+			sysfs_add_file_to_group(&adev->dev->kobj,
+						&dev_attr_cur_node_power_limit.attr,
+						amdgpu_board_attr_group.name);
+			sysfs_add_file_to_group(&adev->dev->kobj, &dev_attr_node_power.attr,
+						amdgpu_board_attr_group.name);
+			sysfs_add_file_to_group(&adev->dev->kobj, &dev_attr_global_ppt_resid.attr,
+						amdgpu_board_attr_group.name);
+			sysfs_add_file_to_group(&adev->dev->kobj,
+						&dev_attr_max_node_power_limit.attr,
+						amdgpu_board_attr_group.name);
+			sysfs_add_file_to_group(&adev->dev->kobj, &dev_attr_npm_status.attr,
+						amdgpu_board_attr_group.name);
+		}
 		if (amdgpu_pm_get_sensor_generic(adev, AMDGPU_PP_SENSOR_UBB_POWER_LIMIT,
 						 (void *)&tmp) != -EOPNOTSUPP) {
 			sysfs_add_file_to_group(&adev->dev->kobj,
@@ -4900,7 +4892,8 @@ static void amdgpu_debugfs_prints_cpu_info(struct seq_file *m,
 	uint32_t num_cpu_cores = amdgpu_dpm_get_num_cpu_cores(adev);
 
 	if (amdgpu_dpm_is_cclk_dpm_supported(adev)) {
-		p_val = kzalloc_objs(uint16_t, num_cpu_cores);
+		p_val = kcalloc(num_cpu_cores, sizeof(uint16_t),
+				GFP_KERNEL);
 
 		if (!amdgpu_dpm_read_sensor(adev, AMDGPU_PP_SENSOR_CPU_CLK,
 					    (void *)p_val, &size)) {
@@ -4917,8 +4910,9 @@ static int amdgpu_debugfs_pm_info_pp(struct seq_file *m, struct amdgpu_device *a
 {
 	uint32_t mp1_ver = amdgpu_ip_version(adev, MP1_HWIP, 0);
 	uint32_t gc_ver = amdgpu_ip_version(adev, GC_HWIP, 0);
+	uint32_t value, mwatt, centiwatt;
 	uint64_t value64 = 0;
-	uint32_t value;
+	uint32_t query = 0;
 	int size;
 
 	/* GPU Clocks */
@@ -4939,22 +4933,25 @@ static int amdgpu_debugfs_pm_info_pp(struct seq_file *m, struct amdgpu_device *a
 		seq_printf(m, "\t%u mV (VDDGFX)\n", value);
 	if (!amdgpu_dpm_read_sensor(adev, AMDGPU_PP_SENSOR_VDDNB, (void *)&value, &size))
 		seq_printf(m, "\t%u mV (VDDNB)\n", value);
-	if (!amdgpu_dpm_read_sensor(adev, AMDGPU_PP_SENSOR_GPU_AVG_POWER, (void *)&value, &size)) {
+	size = sizeof(uint32_t);
+	if (!amdgpu_dpm_read_sensor(adev, AMDGPU_PP_SENSOR_GPU_AVG_POWER, (void *)&query, &size)) {
+		mwatt = power_2_mwatt(query);
+		centiwatt = DIV_ROUND_CLOSEST(mwatt, 10);
 		if (adev->flags & AMD_IS_APU)
-			seq_printf(m, "\t%u.%02u W (average SoC including CPU)\n",
-				   (u32)(value / MILLIWATT_PER_WATT), (u32)(value % MILLIWATT_PER_WATT) / 10);
+			seq_printf(m, "\t%u.%02u W (average SoC including CPU)\n", centiwatt / 100, centiwatt % 100);
 		else
-			seq_printf(m, "\t%u.%02u W (average SoC)\n",
-				   (u32)(value / MILLIWATT_PER_WATT), (u32)(value % MILLIWATT_PER_WATT) / 10);
+			seq_printf(m, "\t%u.%02u W (average SoC)\n", centiwatt / 100, centiwatt % 100);
 	}
-	if (!amdgpu_dpm_read_sensor(adev, AMDGPU_PP_SENSOR_GPU_INPUT_POWER, (void *)&value, &size)) {
+	size = sizeof(uint32_t);
+	if (!amdgpu_dpm_read_sensor(adev, AMDGPU_PP_SENSOR_GPU_INPUT_POWER, (void *)&query, &size)) {
+		mwatt = power_2_mwatt(query);
+		centiwatt = DIV_ROUND_CLOSEST(mwatt, 10);
 		if (adev->flags & AMD_IS_APU)
-			seq_printf(m, "\t%u.%02u W (current SoC including CPU)\n",
-				   (u32)(value / MILLIWATT_PER_WATT), (u32)(value % MILLIWATT_PER_WATT) / 10);
+			seq_printf(m, "\t%u.%02u W (current SoC including CPU)\n", centiwatt / 100, centiwatt % 100);
 		else
-			seq_printf(m, "\t%u.%02u W (current SoC)\n",
-				   (u32)(value / MILLIWATT_PER_WATT), (u32)(value % MILLIWATT_PER_WATT) / 10);
+			seq_printf(m, "\t%u.%02u W (current SoC)\n", centiwatt / 100, centiwatt % 100);
 	}
+	size = sizeof(value);
 	seq_printf(m, "\n");
 
 	/* GPU Temp */
