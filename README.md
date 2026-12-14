@@ -1,115 +1,55 @@
-![Vortyx banner](assets/vortyx-banner2.png)
+![Vortyx logo](assets/vortyx.svg)
 
 # Vortyx kernel
 
-Vortyx is a branded x86_64 Linux kernel fork focused on desktop responsiveness, performance, and stability. It follows official Linux `master` through the `upstream` remote while carrying a downstream Vortyx source/configuration delta.
+Vortyx is a small, stability-first Linux fork for portable x86_64 desktop builds. It tracks official Linux stable releases and keeps its downstream behavior additive, reviewable, and gated by Kconfig. It does not contain copied stale driver or subsystem files.
 
-## What is included
+## Configuration
 
-Vortyx currently preserves the project’s existing scheduler, memory-management, I/O, networking, PCI, graphics, and CPU-frequency changes, together with its original branding and x86_64 configuration. The configuration enables the Vortyx defaults, including 1000 Hz ticks, preemption, performance CPU-frequency defaults, LZ4 zswap, Zstd kernel compression, and NTSYNC where supported by the selected upstream tree.
-
-Source-level changes are part of the Vortyx branch and are therefore active in a Vortyx build by default. Configuration defaults are kept in `arch/x86/configs/vortyx_defconfig`.
-
-## Build
-
-For a normal Vortyx build, use the convenience target:
+The portable desktop configuration starts with the official `arch/x86/configs/x86_64_defconfig` and applies `arch/x86/configs/vortyx.fragment`. Generate it in an output directory with:
 
 ```sh
-make vortyx
+./scripts/vortyx-config.sh ../vortyx-build
 ```
 
-This generates the Vortyx configuration if no `.config` exists, then builds the kernel. To force regeneration of the configuration:
+The fragment enables common desktop capabilities such as NVMe, AMDGPU, Bluetooth, Btrfs/XFS, overlayfs, BPF, BTF, BFQ, zram/zswap, BBR, CAKE, WireGuard, nftables, and module signing. It leaves CPU frequency policy on upstream schedutil defaults and explicitly disables known build/debug hazards such as WERROR, PM trace RTC, forced module unload, and kexec.
+
+`CONFIG_VORTYX_TUNING` is off by default in Kconfig. The Vortyx fragment enables it and separately selects only conservative VFS cache pressure and max-map-count defaults. Scheduler, writeback, swap, readahead, and THP behavior remains upstream until measurements justify a change.
+
+For a build using the generated configuration:
 
 ```sh
-VORTYX_RECONFIGURE=1 ./scripts/vortyx-build.sh
+O=../vortyx-build ./scripts/vortyx-build.sh -j"$(nproc)" all
 ```
 
-The script supports an out-of-tree build directory:
+`VORTYX=0` selects the normal upstream x86_64 defconfig and does not overwrite an existing `.config`:
 
 ```sh
-O=../vortyx-build ./scripts/vortyx-build.sh -j"$(nproc)"
+VORTYX=0 O=../linux-build ./scripts/vortyx-build.sh -j"$(nproc)" all
 ```
 
-If you want upstream configuration defaults instead of the Vortyx defconfig, use:
+The checked-in `arch/x86/configs/vortyx_defconfig` is a generated CI/QEMU configuration. Prefer the fragment helper for desktop builds.
+
+## Updating from stable Linux
+
+The update path uses the official stable repository, enables Git rerere, creates a new immutable branch, and merges the selected stable tag without rewriting published history:
 
 ```sh
-VORTYX=0 make vortyx
+./scripts/update-vortyx.sh              # newest local vX.Y.Z stable tag
+./scripts/update-vortyx.sh v7.3.9       # explicit stable tag
 ```
 
-or:
+The script runs `scripts/vortyx-verify.sh` before printing the command to publish. It never pushes automatically. Conflicts are resolved normally, then rerere records the resolution for later stable updates. Before each update, a `vortyx-before-update-*` tag is created for rollback.
+
+## Verification
 
 ```sh
-VORTYX=0 ./scripts/vortyx-build.sh -j"$(nproc)"
+./scripts/vortyx-verify.sh v7.3.9
+VORTYX_QEMU=1 ./scripts/vortyx-verify.sh v7.3.9
 ```
 
-`VORTYX=0` opts out of Vortyx configuration defaults. It does not remove source-level changes from a Vortyx checkout. To build an unmodified official kernel, switch to the clean `upstream-linux` branch.
+Verification checks the allowlisted diff and line budgets, generates the portable config, runs `prepare modules_prepare`, and runs checkpatch against Vortyx commits. QEMU smoke testing requires `qemu-system-x86_64`; it is opt-in because the host may not provide QEMU.
 
-An existing `.config` is not overwritten automatically. Use `VORTYX_RECONFIGURE=1` when intentionally regenerating it.
+## Policy
 
-## Repository branches
-
-The maintained layout is:
-
-```text
-upstream-linux   exact local tracking branch for upstream/master
-vortyx-next      active Vortyx development branch
-master           release branch; update only from tested vortyx-next
-vortyx-legacy    preserved pre-restructure branch
-```
-
-The `upstream` remote points to the official Linux repository. The `origin` remote remains the Vortyx GitHub fork.
-
-## Updating from official Linux
-
-Run this from `vortyx-next` with a clean worktree:
-
-```sh
-./scripts/update-vortyx.sh
-```
-
-The script fetches `upstream/master`, advances `upstream-linux`, tags the current Vortyx state, and rebases `vortyx-next` onto the new upstream. It never force-pushes or changes the GitHub fork automatically.
-
-If a conflict occurs:
-
-```sh
-git status
-# resolve the file(s)
-git add path/to/resolved-file
-git rebase --continue
-```
-
-To abandon the update:
-
-```sh
-git rebase --abort
-```
-
-After building and testing, publish explicitly:
-
-```sh
-git push --force-with-lease origin vortyx-next
-```
-
-Do not force-push `master` after publishing a release. Promote a tested development branch with a fast-forward merge and tag it:
-
-```sh
-git switch master
-git merge --ff-only vortyx-next
-git tag -a vortyx-<version> -m "Vortyx <version>"
-git push origin master --tags
-```
-
-## Performance and stability policy
-
-Each new performance change should be an identifiable commit and should be benchmarked against the same upstream base. A faster result on one workload is not enough: test latency, throughput, power/thermal behavior, suspend/resume, graphics, networking, storage, and general stability on the hardware Vortyx targets.
-
-Third-party patches must be imported at a pinned commit or exact patch revision. Do not download an unpinned “latest” patch set during builds; reproducible Vortyx releases must be rebuildable from the Git history and configuration in this repository.
-
-## Kernel documentation
-
-The upstream kernel documentation remains authoritative for toolchain requirements, configuration, testing, and reporting bugs:
-
-- [Building requirements](Documentation/process/changes.rst)
-- [Kernel configuration](Documentation/kbuild/kconfig.rst)
-- [Submitting patches](Documentation/process/submitting-patches.rst)
-- [Reporting bugs](Documentation/admin-guide/reporting-issues.rst)
+Stability and correctness take priority over speed. New tuning must be isolated, justified by reproducible A/B measurements on the same upstream base, and removable without copying or overwriting upstream files. Third-party patches must be pinned to an exact commit or patch revision.

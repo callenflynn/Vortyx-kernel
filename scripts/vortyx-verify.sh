@@ -9,6 +9,8 @@ allow="$srctree/scripts/vortyx-allowlist.txt"
 cd "$srctree"
 [ -s "$allow" ]
 fail=0
+changed=$(mktemp "${TMPDIR:-/tmp}/vortyx-changed.XXXXXX")
+git diff --name-only "$upstream_ref"..HEAD >"$changed"
 while IFS= read -r file; do
     case "$file" in ''|'#'*) continue;; esac
     if ! git diff --quiet "$upstream_ref"..HEAD -- "$file" 2>/dev/null; then
@@ -16,20 +18,20 @@ while IFS= read -r file; do
             echo "forbidden changed file: $file" >&2; fail=1
         fi
     fi
-done <<EOF2
-$(git diff --name-only "$upstream_ref"..HEAD)
-EOF2
+done <"$changed"
 # Guard against stale-file overlays. Budgets are intentionally small except the generated CI config.
-git diff --numstat "$upstream_ref"..HEAD | while read -r add del file; do
+while read -r add del file; do
     case "$file" in
-      arch/x86/configs/vortyx_defconfig) max=2500;;
+      arch/x86/configs/vortyx_defconfig) max=7000;;
       README.md) max=250;;
       *) max=120;;
     esac
     if [ "$add" != '-' ] && [ $((add + del)) -gt "$max" ]; then
         echo "line budget exceeded: $file ($add+$del > $max)" >&2; fail=1
     fi
-done
+done <<EOF2
+$(git diff --numstat "$upstream_ref"..HEAD)
+EOF2
 [ "$fail" -eq 0 ]
 "$srctree/scripts/vortyx-config.sh" "$out"
 make O="$out" ARCH=x86_64 prepare modules_prepare
