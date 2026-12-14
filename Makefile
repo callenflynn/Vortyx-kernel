@@ -2425,7 +2425,7 @@ endif # need-sub-make
 # VORTYX=0 only opts out of the Vortyx configuration defaults.
 PHONY += vortyx-config vortyx
 vortyx-config:
-	$(Q)$(MAKE) VORTYX=$(VORTYX) defconfig
+	$(Q)$(MAKE) -f $(abs_srctree)/Makefile O=$(abs_output) VORTYX=$(VORTYX) defconfig
 
 vortyx: vortyx-config
 	$(Q)$(MAKE) VORTYX=$(VORTYX)
