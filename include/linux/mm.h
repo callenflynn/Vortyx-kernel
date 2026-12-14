@@ -206,7 +206,7 @@ static inline void __mm_zero_struct_page(struct page *page)
  * that.
  */
 #define MAPCOUNT_ELF_CORE_MARGIN	(5)
-#ifdef CONFIG_ZENIFY
+#ifdef CONFIG_VORTYX_MAX_MAP_COUNT
 #define DEFAULT_MAX_MAP_COUNT	(16777216)
 #else
 #define DEFAULT_MAX_MAP_COUNT	(USHRT_MAX - MAPCOUNT_ELF_CORE_MARGIN)

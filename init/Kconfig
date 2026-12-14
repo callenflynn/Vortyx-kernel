@@ -223,13 +223,31 @@ config THREAD_INFO_IN_TASK
 
 menu "General setup"
 
-config ZENIFY
-	bool "Vortyx responsiveness defaults"
+config VORTYX_TUNING
+	bool "Vortyx conservative desktop tuning"
+	default n
+	help
+	  Enable individually selectable Vortyx desktop defaults. The defaults
+	  retained by this option are conservative and do not alter scheduler,
+	  writeback, swap, readahead, or transparent-hugepage behavior.
+
+if VORTYX_TUNING
+
+config VORTYX_CACHE_PRESSURE
+	bool "Lower VFS cache pressure"
 	default y
 	help
-	  Enable Vortyx defaults intended to improve interactive latency.
-	  These defaults may trade some throughput or power efficiency for
-	  responsiveness and can be disabled with CONFIG_ZENIFY=n.
+	  Use a lower VFS cache reclaim pressure (50 instead of 100), retaining
+	  dentries and inodes longer for desktop workloads.
+
+config VORTYX_MAX_MAP_COUNT
+	bool "Raise maximum memory map count"
+	default y
+	help
+	  Raise the default max_map_count to 16 million for applications that
+	  use many mappings. This is a default only and remains sysctl-tunable.
+
+endif
 
 config BROKEN
 	bool

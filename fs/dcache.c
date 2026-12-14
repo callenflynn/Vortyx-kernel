@@ -75,7 +75,7 @@
  * If no ancestor relationship:
  * arbitrary, since it's serialized on rename_lock
  */
-#ifdef CONFIG_ZENIFY
+#ifdef CONFIG_VORTYX_CACHE_PRESSURE
 static int sysctl_vfs_cache_pressure __read_mostly = 50;
 #else
 static int sysctl_vfs_cache_pressure __read_mostly = 100;
