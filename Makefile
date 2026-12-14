@@ -2424,8 +2424,14 @@ endif # need-sub-make
 # Vortyx convenience targets. Source-level Vortyx changes are part of this branch;
 # VORTYX=0 only opts out of the Vortyx configuration defaults.
 PHONY += vortyx-config vortyx
+ifeq ($(VORTYX),1)
 vortyx-config:
-	$(Q)$(MAKE) -f $(abs_srctree)/Makefile O=$(abs_output) VORTYX=$(VORTYX) defconfig
+	$(Q)cp $(abs_srctree)/arch/x86/configs/vortyx_defconfig $(abs_output)/.config
+	$(Q)$(MAKE) -f $(abs_srctree)/Makefile O=$(abs_output) VORTYX=1 olddefconfig
+else
+vortyx-config:
+	$(Q)$(MAKE) -f $(abs_srctree)/Makefile O=$(abs_output) VORTYX=0 defconfig
+endif
 
 vortyx: vortyx-config
 	$(Q)$(MAKE) VORTYX=$(VORTYX)
