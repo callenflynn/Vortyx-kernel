@@ -12,7 +12,7 @@ ifeq ($(VORTYX),1)
 ifndef KCONFIG_DEFCONFIG_LIST
 export KCONFIG_DEFCONFIG_LIST = $(srctree)/arch/x86/configs/vortyx_defconfig
 endif
-endif (vortyx: rebuild tuning on current upstream)
+endif
 
 # *DOCUMENTATION*
 # To see a list of typical targets execute "make help"
@@ -2406,14 +2406,15 @@ endif # config-build
 endif # mixed-build
 endif # need-sub-make
 
-# Vortyx convenience targets. Source-level Vortyx changes are part of this branch;
-# VORTYX=0 only opts out of the Vortyx configuration defaults.
+# Vortyx convenience targets. The merge helper creates a config in O=.
 PHONY += vortyx-config vortyx
+ifeq ($(need-sub-make),)
 vortyx-config:
-	$(Q)$(MAKE) VORTYX=$(VORTYX) $(if $(filter 0,$(VORTYX)),defconfig,vortyx_defconfig)
+	$(Q)$(srctree)/scripts/vortyx-config.sh $(abs_output)
 
 vortyx: vortyx-config
 	$(Q)$(MAKE) VORTYX=$(VORTYX)
+endif
 
 
 PHONY += FORCE

@@ -10,7 +10,20 @@ merge="$srctree/scripts/kconfig/merge_config.sh"
 [ -r "$base" ] || { echo "base config not found: $base" >&2; exit 2; }
 [ -x "$merge" ] || chmod +x "$merge"
 mkdir -p "$out"
-make O="$out" ARCH="$arch" x86_64_defconfig >/dev/null
-"$merge" -m -O "$out" "$out/.config" "$srctree/arch/x86/configs/vortyx.fragment"
-make O="$out" ARCH="$arch" olddefconfig
+if [ "${VORTYX:-1}" = 0 ]; then
+    if [ -e "$out/.config" ]; then
+        echo "VORTYX=0: preserving existing $out/.config" >&2
+    else
+        make O="$out" ARCH="$arch" x86_64_defconfig >/dev/null
+    fi
+else
+    if [ -e "$out/.config" ]; then
+        base_config="$out/.config"
+    else
+        make O="$out" ARCH="$arch" x86_64_defconfig >/dev/null
+        base_config="$out/.config"
+    fi
+    "$merge" -m -O "$out" "$base_config" "$srctree/arch/x86/configs/vortyx.fragment"
+    make O="$out" ARCH="$arch" olddefconfig
+fi
 printf '%s\n' "Vortyx config written to $out/.config"
