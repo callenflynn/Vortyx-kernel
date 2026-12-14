@@ -3,7 +3,16 @@ VERSION = 7
 PATCHLEVEL = 3
 SUBLEVEL = 9
 EXTRAVERSION =
-NAME = Baby Opossum Posse
+NAME = Vortyx
+
+# Vortyx defaults are used when no configuration override is supplied.
+# Set VORTYX=0 to use the normal upstream defconfig instead.
+VORTYX ?= 1
+ifeq ($(VORTYX),1)
+ifndef KCONFIG_DEFCONFIG_LIST
+export KCONFIG_DEFCONFIG_LIST = $(srctree)/arch/x86/configs/vortyx_defconfig
+endif
+endif (vortyx: rebuild tuning on current upstream)
 
 # *DOCUMENTATION*
 # To see a list of typical targets execute "make help"
@@ -2396,6 +2405,16 @@ existing-targets := $(wildcard $(sort $(targets)))
 endif # config-build
 endif # mixed-build
 endif # need-sub-make
+
+# Vortyx convenience targets. Source-level Vortyx changes are part of this branch;
+# VORTYX=0 only opts out of the Vortyx configuration defaults.
+PHONY += vortyx-config vortyx
+vortyx-config:
+	$(Q)$(MAKE) VORTYX=$(VORTYX) $(if $(filter 0,$(VORTYX)),defconfig,vortyx_defconfig)
+
+vortyx: vortyx-config
+	$(Q)$(MAKE) VORTYX=$(VORTYX)
+
 
 PHONY += FORCE
 FORCE:
