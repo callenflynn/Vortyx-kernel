@@ -25,7 +25,7 @@ menu "General setup"
 
 config ZENIFY
 	bool "Vortyx responsiveness defaults"
-	default y
+	default n
 	help
 	  Enable Vortyx defaults intended to improve interactive latency.
 	  These defaults may trade some throughput or power efficiency for
