@@ -23,6 +23,14 @@ config THREAD_INFO_IN_TASK
 
 menu "General setup"
 
+config ZENIFY
+	bool "Vortyx responsiveness defaults"
+	default y
+	help
+	  Enable Vortyx defaults intended to improve interactive latency.
+	  These defaults may trade some throughput or power efficiency for
+	  responsiveness and can be disabled with CONFIG_ZENIFY=n.
+
 config BROKEN
 	bool
 	help
