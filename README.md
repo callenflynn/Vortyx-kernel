@@ -2,13 +2,8 @@
 
 # Vortyx kernel
 
-Vortyx is a branded x86_64 Linux kernel fork focused on desktop responsiveness, performance, and stability. It follows official Linux `master` through the `upstream` remote while carrying a downstream Vortyx source/configuration delta.
+Vortyx is an x86_64 Linux kernel focused on responsiveness, performance, and stability. 
 
-## What is included
-
-Vortyx currently preserves the project’s existing scheduler, memory-management, I/O, networking, PCI, graphics, and CPU-frequency changes, together with its original branding and x86_64 configuration. The configuration enables the Vortyx defaults, including 1000 Hz ticks, preemption, performance CPU-frequency defaults, LZ4 zswap, Zstd kernel compression, and NTSYNC where supported by the selected upstream tree.
-
-Source-level changes are part of the Vortyx branch and are therefore active in a Vortyx build by default. Configuration defaults are kept in `arch/x86/configs/vortyx_defconfig`.
 
 ## Build
 
