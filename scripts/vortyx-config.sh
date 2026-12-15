@@ -26,4 +26,7 @@ else
     "$merge" -m -O "$out" "$base_config" "$srctree/arch/x86/configs/vortyx.fragment"
     yes "" | make O="$out" ARCH="$arch" oldconfig
 fi
+# Stable trees may add hidden symbols after the base defconfig was generated.
+# Answer their upstream defaults and generate auto.conf before prepare runs.
+yes "" | make O="$out" ARCH="$arch" syncconfig
 printf '%s\n' "Vortyx config written to $out/.config"
