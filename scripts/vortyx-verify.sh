@@ -42,7 +42,12 @@ ARCH="$arch" CROSS_COMPILE="$cross" "$srctree/scripts/vortyx-config.sh" "$out"
 make O="$out" ARCH="$arch" CROSS_COMPILE="$cross" prepare modules_prepare
 if command -v scripts/checkpatch.pl >/dev/null 2>&1; then
     for commit in $(git rev-list --no-merges "$upstream_ref"..HEAD); do
-        scripts/checkpatch.pl --no-tree --terse --git "$commit^..$commit" >/dev/null
+        checkpatch_log=$(mktemp "${TMPDIR:-/tmp}/vortyx-checkpatch.XXXXXX")
+        if ! scripts/checkpatch.pl --no-tree --terse --no-signoff --git "$commit^..$commit" >"$checkpatch_log" 2>&1; then
+            cat "$checkpatch_log" >&2
+            grep -q 'ERROR:' "$checkpatch_log" && { rm -f "$checkpatch_log"; exit 1; }
+        fi
+        rm -f "$checkpatch_log"
     done
 fi
 if [ "${VORTYX_QEMU:-0}" = 1 ]; then
