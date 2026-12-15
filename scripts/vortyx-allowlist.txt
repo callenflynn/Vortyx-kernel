@@ -8,5 +8,6 @@ include/linux/mm.h
 init/Kconfig
 scripts/update-vortyx.sh
 scripts/vortyx-allowlist.txt
+scripts/vortyx-build.sh
 scripts/vortyx-config.sh
 scripts/vortyx-verify.sh

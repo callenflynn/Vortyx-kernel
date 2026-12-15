@@ -6,6 +6,11 @@ srctree=$(CDPATH= cd -- "$script_dir/.." && pwd)
 upstream_ref=${1:-"$(git -C "$srctree" describe --tags --match 'v[0-9]*' --abbrev=0)"}
 out=${VORTYX_VERIFY_OUT:-"$(mktemp -d "${TMPDIR:-/tmp}/vortyx-verify.XXXXXX")"}
 allow="$srctree/scripts/vortyx-allowlist.txt"
+arch=${ARCH:-x86_64}
+cross=${CROSS_COMPILE:-}
+if [ -z "$cross" ] && command -v x86_64-linux-gnu-gcc >/dev/null 2>&1; then
+    cross=x86_64-linux-gnu-
+fi
 cd "$srctree"
 [ -s "$allow" ]
 fail=0
@@ -33,8 +38,8 @@ done <<EOF2
 $(git diff --numstat "$upstream_ref"..HEAD)
 EOF2
 [ "$fail" -eq 0 ]
-"$srctree/scripts/vortyx-config.sh" "$out"
-make O="$out" ARCH=x86_64 prepare modules_prepare
+ARCH="$arch" CROSS_COMPILE="$cross" "$srctree/scripts/vortyx-config.sh" "$out"
+make O="$out" ARCH="$arch" CROSS_COMPILE="$cross" prepare modules_prepare
 if command -v scripts/checkpatch.pl >/dev/null 2>&1; then
     for commit in $(git rev-list --no-merges "$upstream_ref"..HEAD); do
         scripts/checkpatch.pl --no-tree --terse --git "$commit^..$commit" >/dev/null
@@ -42,7 +47,7 @@ if command -v scripts/checkpatch.pl >/dev/null 2>&1; then
 fi
 if [ "${VORTYX_QEMU:-0}" = 1 ]; then
     command -v qemu-system-x86_64 >/dev/null 2>&1 || { echo 'VORTYX_QEMU=1 requires qemu-system-x86_64' >&2; exit 2; }
-    make O="$out" ARCH=x86_64 -j"${JOBS:-2}" bzImage
+    make O="$out" ARCH="$arch" CROSS_COMPILE="$cross" -j"${JOBS:-2}" bzImage
     timeout "${QEMU_TIMEOUT:-20}" qemu-system-x86_64 -nographic -no-reboot -m 512 \
       -kernel "$out/arch/x86/boot/bzImage" -append 'console=ttyS0 panic=-1' \
       -serial stdio -display none 2>&1 | tee "$out/qemu.log" || true
