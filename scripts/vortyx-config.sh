@@ -24,6 +24,6 @@ else
         base_config="$out/.config"
     fi
     "$merge" -m -O "$out" "$base_config" "$srctree/arch/x86/configs/vortyx.fragment"
-    make O="$out" ARCH="$arch" olddefconfig
+    yes "" | make O="$out" ARCH="$arch" oldconfig
 fi
 printf '%s\n' "Vortyx config written to $out/.config"
